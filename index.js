@@ -647,19 +647,11 @@ function assetAllocationBurn (assetOpts, txOpts, utxos, assetMap, sysChangeAddre
 function assetAllocationMint (assetOpts, txOpts, utxos, assetMap, sysChangeAddress, feeRate, network) {
   const txVersion = utils.SYSCOIN_TX_VERSION_ALLOCATION_MINT
   const dataAmount = ext.BN_ZERO
-  if (assetOpts.txparentnodes.length > utils.USHRT_MAX()) {
-    console.log('tx parent nodes exceeds maximum allowable size of: ', utils.USHRT_MAX(), '. Found size: ', assetOpts.txparentnodes.length)
-    return {
-      error: 'INVALID_PARENT_NODES',
-      message: 'tx parent nodes exceeds maximum allowable size of: ' + utils.USHRT_MAX() + '. Found size: ' + assetOpts.txparentnodes.length
-    }
-  }
-  if (assetOpts.receiptparentnodes.length > utils.USHRT_MAX()) {
-    console.log('receipt parent nodes exceeds maximum allowable size of: ', utils.USHRT_MAX(), '. Found size: ', assetOpts.receiptparentnodes.length)
-    return {
-      error: 'INVALID_PARENT_NODES',
-      message: 'receipt parent nodes exceeds maximum allowable size of: ' + utils.USHRT_MAX() + '. Found size: ' + assetOpts.receiptparentnodes.length
-    }
+  // The parent-node vectors are length-prefixed. Their byte offsets are uint16,
+  // and the proof is non-witness data subject to the 400,000 WU standard tx limit.
+  const maxStandardVsize = 100000
+  if (assetOpts.txparentnodes.length + assetOpts.receiptparentnodes.length >= maxStandardVsize) {
+    return { error: 'INVALID_PARENT_NODES', message: 'Mint proofs exceed the standard transaction weight budget' }
   }
   // find byte offset of tx data in the parent nodes
   assetOpts.txpos = assetOpts.txparentnodes.indexOf(assetOpts.txvalue)
@@ -679,8 +671,15 @@ function assetAllocationMint (assetOpts, txOpts, utxos, assetMap, sysChangeAddre
       message: 'Could not find receipt value in receipt parent nodes'
     }
   }
+  if (assetOpts.txpos > utils.USHRT_MAX() || assetOpts.receiptpos > utils.USHRT_MAX()) {
+    return { error: 'INVALID_PARENT_NODES', message: 'Mint proof value offset exceeds uint16' }
+  }
   const dataBuffer = syscoinBufferUtils.serializeMintSyscoin(assetOpts)
-  return createAssetTransaction(txVersion, txOpts, utxos, dataBuffer, dataAmount, assetMap, sysChangeAddress, feeRate, network)
+  const result = createAssetTransaction(txVersion, txOpts, utxos, dataBuffer, dataAmount, assetMap, sysChangeAddress, feeRate, network)
+  if (result.size > maxStandardVsize) {
+    return { error: 'INVALID_PARENT_NODES', message: 'Funded mint exceeds the standard transaction weight budget' }
+  }
+  return result
 }
 
 function syscoinBurnToAssetAllocation (txOpts, utxos, assetMap, sysChangeAddress, feeRate, network) {

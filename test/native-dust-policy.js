@@ -424,3 +424,20 @@ for (const rate of [1, 100]) {
     assert.equal(decoded.allocation[0].values[0].value.toString(), '500')
   })
 }
+
+test('large mint parent vectors use the uint16 limit for offsets and fit the standard weight budget', () => {
+  const fixture = require('./fixtures').find(f => f.version === 140)
+  const mint = function (prefix, total) {
+    const opts = clone(fixture.assetOpts)
+    opts.txparentnodes = Buffer.concat([Buffer.alloc(prefix), opts.txvalue, Buffer.alloc(total - prefix - opts.txvalue.length)])
+    const map = new Map([['2615707979', { changeAddress: destinations[2][1].address, outputs: [{ address: destinations[4][1].address, value: new BN(500) }] }]])
+    return candidate.assetAllocationMint(opts, { rbf: true }, coins(10000000), map, destinations[1][1].address, new BN(10), network)
+  }
+  const result = mint(65535, 70000)
+  assert.equal(result.txVersion, 140)
+  const decoded = bufferUtils.deserializeMintSyscoin(Buffer.from(bitcoin.script.decompile(result.outputs.find(o => o.script).script)[1]))
+  assert.equal(decoded.txpos, 65535)
+  assert.equal(decoded.txparentnodes.length, 70000)
+  strictAssert.match(mint(65536, 70000).message, /offset exceeds uint16/)
+  strictAssert.match(mint(2, 100000).message, /weight budget/)
+})
