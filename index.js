@@ -763,6 +763,9 @@ function decodeRawTransaction (tx, network) {
 }
 
 function getOutputType (script) {
+  // Core reports native v2/32 P2MR as witness_unknown. Confirm its exact
+  // script encoding before displaying an address for the witness program.
+  if (script.length === 34 && script[0] === bitcoinops.OP_2 && script[1] === 32) return 'witness_unknown'
   try {
     const chunks = bitcoin.script.decompile(script)
     if (!chunks) return 'nonstandard'
@@ -876,6 +879,8 @@ function getOutputAddresses (script, network) {
     const targetNetwork = network || utils.syscoinNetworks.mainnet
 
     switch (type) {
+      case 'witness_unknown':
+        return [bitcoin.address.toBech32(script.subarray(2), 2, targetNetwork.bech32)]
       case 'pubkeyhash':
         return [bitcoin.address.fromOutputScript(script, targetNetwork)]
       case 'scripthash':
