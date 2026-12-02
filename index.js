@@ -112,8 +112,12 @@ function createTransaction (txOpts, utxos, changeAddress, outputsArr, feeRate, n
       }
     }
     totalBlobLen = txOpts.blobData.length
+    if (!Number.isSafeInteger(totalBlobLen) || totalBlobLen < 1 || totalBlobLen > 2097152) {
+      return { error: 'INVALID_BLOB', message: 'PoDA blob must contain between 1 and 2097152 bytes' }
+    }
     txVersion = utils.SYSCOIN_TX_VERSION_NEVM_DATA
     dataBuffer = syscoinBufferUtils.serializePoDA({ blobHash: txOpts.blobHash })
+    totalMemoLen = bitcoin.payments.embed({ data: [dataBuffer] }).output.length
   }
   let res
   try {
@@ -172,7 +176,7 @@ function createTransaction (txOpts, utxos, changeAddress, outputsArr, feeRate, n
   const inputs = res.inputs
   let outputs = res.outputs
 
-  optimizeFees(txVersion, inputs, outputs, feeRate)
+  optimizeFees(txVersion, inputs, outputs, feeRate, totalBlobLen)
   try {
     // A selector must never drop/reorder an explicit recipient, including MAX.
     for (let i = 0; i < requested.length; i++) {
@@ -224,8 +228,8 @@ function createTransaction (txOpts, utxos, changeAddress, outputsArr, feeRate, n
     }
   })
 
-  // Get the actual fee and size
-  const bytesAccum = coinSelect.utils.transactionBytes(inputs, outputs)
+  // Report the same policy vsize used to fund the transaction.
+  const bytesAccum = coinSelect.utils.transactionBytes(inputs, outputs, totalBlobLen)
 
   return {
     success: true,
@@ -293,7 +297,7 @@ function optimizeOutputs (outputs, assetAllocations) {
   })
 }
 
-function optimizeFees (txVersion, inputs, outputs, feeRate) {
+function optimizeFees (txVersion, inputs, outputs, feeRate, blobSize) {
   const changeOutputs = outputs.filter(output => output.changeIndex !== undefined)
   if (changeOutputs.length > 1) {
     console.log('optimizeFees: too many change outputs')
@@ -304,7 +308,7 @@ function optimizeFees (txVersion, inputs, outputs, feeRate) {
     return
   }
   const changeOutput = changeOutputs[0]
-  const bytesAccum = coinSelect.utils.transactionBytes(inputs, outputs)
+  const bytesAccum = coinSelect.utils.transactionBytes(inputs, outputs, blobSize)
   const feeRequired = ext.mul(feeRate, bytesAccum)
   let feeFoundInOut = ext.sub(coinSelect.utils.sumOrNaN(inputs), coinSelect.utils.sumOrNaN(outputs))
   // first output of burn to sys is not accounted for with inputs, its minted based on sysx asset output to burn
@@ -313,11 +317,11 @@ function optimizeFees (txVersion, inputs, outputs, feeRate) {
   }
   if (feeFoundInOut && ext.gt(feeFoundInOut, feeRequired)) {
     const reduceFee = ext.sub(feeFoundInOut, feeRequired)
-    console.log('optimizeFees: reducing fees by: ' + reduceFee.toNumber())
+    console.log('optimizeFees: reducing fees by: ' + reduceFee.toString(10))
     // add to change to effectively reduce fee
     changeOutput.value = ext.add(changeOutput.value, reduceFee)
   } else if (ext.lt(feeFoundInOut, feeRequired)) {
-    console.log('optimizeFees: warning, not enough fees found in transaction: required: ' + feeRequired.toNumber() + ' found: ' + feeFoundInOut.toNumber())
+    console.log('optimizeFees: warning, not enough fees found in transaction: required: ' + feeRequired.toString(10) + ' found: ' + feeFoundInOut.toString(10))
   }
 }
 
@@ -913,6 +917,11 @@ function getOutputAddresses (script, network) {
   }
 }
 
+function formatAssetAmount (amount) {
+  const digits = amount.toString(10).padStart(9, '0')
+  return digits.slice(0, -8) + '.' + digits.slice(-8)
+}
+
 function decodeSyscoinData (tx) {
   const syscoinData = {
     txtype: getSyscoinTxType(tx.version),
@@ -934,7 +943,7 @@ function decodeSyscoinData (tx) {
             values: allocation.values.map(value => ({
               n: value.n,
               value: value.value.toString(),
-              valueFormatted: (value.value.toNumber() / 100000000).toFixed(8)
+              valueFormatted: formatAssetAmount(value.value)
             }))
           }))
         }
@@ -1024,7 +1033,7 @@ function decodeBurnData (tx) {
           values: allocation.values.map(value => ({
             n: value.n,
             value: value.value.toString(),
-            valueFormatted: (value.value.toNumber() / 100000000).toFixed(8)
+            valueFormatted: formatAssetAmount(value.value)
           }))
         }))
         : null
@@ -1063,7 +1072,7 @@ function decodeMintData (tx) {
           values: allocation.values.map(value => ({
             n: value.n,
             value: value.value.toString(),
-            valueFormatted: (value.value.toNumber() / 100000000).toFixed(8)
+            valueFormatted: formatAssetAmount(value.value)
           }))
         }))
         : null,

@@ -42,7 +42,7 @@ This is calculated independently by `utils.finalize`, irrespective of the algori
 
 ``` javascript
 let coinSelect = require('coinselectsyscoin')
-let feeRate = 55 // satoshis per byte
+let feeRate = 55 // satoshis per virtual byte
 let utxos = [
   ...,
   {

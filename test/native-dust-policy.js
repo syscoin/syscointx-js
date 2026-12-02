@@ -441,3 +441,24 @@ test('large mint parent vectors use the uint16 limit for offsets and fit the sta
   strictAssert.match(mint(65536, 70000).message, /offset exceeds uint16/)
   strictAssert.match(mint(2, 100000).message, /weight budget/)
 })
+
+test('PoDA funding, optimization and reported size charge the complete sidecar policy vsize', () => {
+  const rate = new BN(7)
+  const opts = length => ({ rbf: true, blobHash: Buffer.alloc(32, 1), blobData: Buffer.alloc(length, 2) })
+  const inputs = coins(1000000)
+  for (const size of [99, 100, 101, 2097152]) {
+    for (const prefunded of [false, true]) {
+      const result = candidate.createTransaction(opts(size), inputs, owner, [], rate, network, prefunded ? inputs.utxos.slice() : [])
+      assert.ok(result.success)
+      const expected = 11 + 68 + 34 + 48 + Math.floor(size / 100)
+      assert.equal(result.size.toNumber(), expected)
+      assert.equal(result.fee.toNumber(), rate.toNumber() * expected)
+      assert.equal(inputs.utxos[0].value.sub(result.outputs.find(output => output.changeIndex !== undefined).value).toString(), result.fee.toString())
+    }
+    const max = candidate.createTransaction(opts(size), inputs, owner, [{ address: owner, value: inputs.utxos[0].value, subtractFeeFrom: true }], rate, network)
+    assert.ok(max.success)
+    assert.equal(max.fee.toNumber(), (11 + 68 + 34 + 48 + Math.floor(size / 100)) * 7)
+  }
+  assert.equal(candidate.createPoDA(opts(0), inputs, owner, rate, network).error, 'INVALID_BLOB')
+  assert.equal(candidate.createPoDA(opts(2097153), inputs, owner, rate, network).error, 'INVALID_BLOB')
+})

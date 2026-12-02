@@ -53,7 +53,7 @@
     "bitcoin-ops": "^1.4.1",
     "bitcoinjs-lib": "^7.0.5",
     "bn.js": "^5.2.4",
-    "coinselectsyscoin": "git+https://github.com/syscoin/coinselectsyscoin.git#01121ffc5ba45caa00dae96564ace717a94fc06c",
+    "coinselectsyscoin": "git+https://github.com/syscoin/coinselectsyscoin.git#f2e274841ceabe7928b85089eac6420a99442374",
     "ecpair": "^3.0.1",
     "typeforce": "^1.18.0",
     "varuint-bitcoin": "^2.0.0"
