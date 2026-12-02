@@ -424,3 +424,41 @@ for (const rate of [1, 100]) {
     assert.equal(decoded.allocation[0].values[0].value.toString(), '500')
   })
 }
+
+test('large mint parent vectors use the uint16 limit for offsets and fit the standard weight budget', () => {
+  const fixture = require('./fixtures').find(f => f.version === 140)
+  const mint = function (prefix, total) {
+    const opts = clone(fixture.assetOpts)
+    opts.txparentnodes = Buffer.concat([Buffer.alloc(prefix), opts.txvalue, Buffer.alloc(total - prefix - opts.txvalue.length)])
+    const map = new Map([['2615707979', { changeAddress: destinations[2][1].address, outputs: [{ address: destinations[4][1].address, value: new BN(500) }] }]])
+    return candidate.assetAllocationMint(opts, { rbf: true }, coins(10000000), map, destinations[1][1].address, new BN(10), network)
+  }
+  const result = mint(65535, 70000)
+  assert.equal(result.txVersion, 140)
+  const decoded = bufferUtils.deserializeMintSyscoin(Buffer.from(bitcoin.script.decompile(result.outputs.find(o => o.script).script)[1]))
+  assert.equal(decoded.txpos, 65535)
+  assert.equal(decoded.txparentnodes.length, 70000)
+  strictAssert.match(mint(65536, 70000).message, /offset exceeds uint16/)
+  strictAssert.match(mint(2, 100000).message, /weight budget/)
+})
+
+test('PoDA funding, optimization and reported size charge the complete sidecar policy vsize', () => {
+  const rate = new BN(7)
+  const opts = length => ({ rbf: true, blobHash: Buffer.alloc(32, 1), blobData: Buffer.alloc(length, 2) })
+  const inputs = coins(1000000)
+  for (const size of [99, 100, 101, 2097152]) {
+    for (const prefunded of [false, true]) {
+      const result = candidate.createTransaction(opts(size), inputs, owner, [], rate, network, prefunded ? inputs.utxos.slice() : [])
+      assert.ok(result.success)
+      const expected = 11 + 68 + 34 + 48 + Math.floor(size / 100)
+      assert.equal(result.size.toNumber(), expected)
+      assert.equal(result.fee.toNumber(), rate.toNumber() * expected)
+      assert.equal(inputs.utxos[0].value.sub(result.outputs.find(output => output.changeIndex !== undefined).value).toString(), result.fee.toString())
+    }
+    const max = candidate.createTransaction(opts(size), inputs, owner, [{ address: owner, value: inputs.utxos[0].value, subtractFeeFrom: true }], rate, network)
+    assert.ok(max.success)
+    assert.equal(max.fee.toNumber(), (11 + 68 + 34 + 48 + Math.floor(size / 100)) * 7)
+  }
+  assert.equal(candidate.createPoDA(opts(0), inputs, owner, rate, network).error, 'INVALID_BLOB')
+  assert.equal(candidate.createPoDA(opts(2097153), inputs, owner, rate, network).error, 'INVALID_BLOB')
+})

@@ -112,8 +112,12 @@ function createTransaction (txOpts, utxos, changeAddress, outputsArr, feeRate, n
       }
     }
     totalBlobLen = txOpts.blobData.length
+    if (!Number.isSafeInteger(totalBlobLen) || totalBlobLen < 1 || totalBlobLen > 2097152) {
+      return { error: 'INVALID_BLOB', message: 'PoDA blob must contain between 1 and 2097152 bytes' }
+    }
     txVersion = utils.SYSCOIN_TX_VERSION_NEVM_DATA
     dataBuffer = syscoinBufferUtils.serializePoDA({ blobHash: txOpts.blobHash })
+    totalMemoLen = bitcoin.payments.embed({ data: [dataBuffer] }).output.length
   }
   let res
   try {
@@ -172,7 +176,7 @@ function createTransaction (txOpts, utxos, changeAddress, outputsArr, feeRate, n
   const inputs = res.inputs
   let outputs = res.outputs
 
-  optimizeFees(txVersion, inputs, outputs, feeRate)
+  optimizeFees(txVersion, inputs, outputs, feeRate, totalBlobLen)
   try {
     // A selector must never drop/reorder an explicit recipient, including MAX.
     for (let i = 0; i < requested.length; i++) {
@@ -224,8 +228,8 @@ function createTransaction (txOpts, utxos, changeAddress, outputsArr, feeRate, n
     }
   })
 
-  // Get the actual fee and size
-  const bytesAccum = coinSelect.utils.transactionBytes(inputs, outputs)
+  // Report the same policy vsize used to fund the transaction.
+  const bytesAccum = coinSelect.utils.transactionBytes(inputs, outputs, totalBlobLen)
 
   return {
     success: true,
@@ -293,7 +297,7 @@ function optimizeOutputs (outputs, assetAllocations) {
   })
 }
 
-function optimizeFees (txVersion, inputs, outputs, feeRate) {
+function optimizeFees (txVersion, inputs, outputs, feeRate, blobSize) {
   const changeOutputs = outputs.filter(output => output.changeIndex !== undefined)
   if (changeOutputs.length > 1) {
     console.log('optimizeFees: too many change outputs')
@@ -304,7 +308,7 @@ function optimizeFees (txVersion, inputs, outputs, feeRate) {
     return
   }
   const changeOutput = changeOutputs[0]
-  const bytesAccum = coinSelect.utils.transactionBytes(inputs, outputs)
+  const bytesAccum = coinSelect.utils.transactionBytes(inputs, outputs, blobSize)
   const feeRequired = ext.mul(feeRate, bytesAccum)
   let feeFoundInOut = ext.sub(coinSelect.utils.sumOrNaN(inputs), coinSelect.utils.sumOrNaN(outputs))
   // first output of burn to sys is not accounted for with inputs, its minted based on sysx asset output to burn
@@ -313,11 +317,11 @@ function optimizeFees (txVersion, inputs, outputs, feeRate) {
   }
   if (feeFoundInOut && ext.gt(feeFoundInOut, feeRequired)) {
     const reduceFee = ext.sub(feeFoundInOut, feeRequired)
-    console.log('optimizeFees: reducing fees by: ' + reduceFee.toNumber())
+    console.log('optimizeFees: reducing fees by: ' + reduceFee.toString(10))
     // add to change to effectively reduce fee
     changeOutput.value = ext.add(changeOutput.value, reduceFee)
   } else if (ext.lt(feeFoundInOut, feeRequired)) {
-    console.log('optimizeFees: warning, not enough fees found in transaction: required: ' + feeRequired.toNumber() + ' found: ' + feeFoundInOut.toNumber())
+    console.log('optimizeFees: warning, not enough fees found in transaction: required: ' + feeRequired.toString(10) + ' found: ' + feeFoundInOut.toString(10))
   }
 }
 
@@ -647,19 +651,11 @@ function assetAllocationBurn (assetOpts, txOpts, utxos, assetMap, sysChangeAddre
 function assetAllocationMint (assetOpts, txOpts, utxos, assetMap, sysChangeAddress, feeRate, network) {
   const txVersion = utils.SYSCOIN_TX_VERSION_ALLOCATION_MINT
   const dataAmount = ext.BN_ZERO
-  if (assetOpts.txparentnodes.length > utils.USHRT_MAX()) {
-    console.log('tx parent nodes exceeds maximum allowable size of: ', utils.USHRT_MAX(), '. Found size: ', assetOpts.txparentnodes.length)
-    return {
-      error: 'INVALID_PARENT_NODES',
-      message: 'tx parent nodes exceeds maximum allowable size of: ' + utils.USHRT_MAX() + '. Found size: ' + assetOpts.txparentnodes.length
-    }
-  }
-  if (assetOpts.receiptparentnodes.length > utils.USHRT_MAX()) {
-    console.log('receipt parent nodes exceeds maximum allowable size of: ', utils.USHRT_MAX(), '. Found size: ', assetOpts.receiptparentnodes.length)
-    return {
-      error: 'INVALID_PARENT_NODES',
-      message: 'receipt parent nodes exceeds maximum allowable size of: ' + utils.USHRT_MAX() + '. Found size: ' + assetOpts.receiptparentnodes.length
-    }
+  // The parent-node vectors are length-prefixed. Their byte offsets are uint16,
+  // and the proof is non-witness data subject to the 400,000 WU standard tx limit.
+  const maxStandardVsize = 100000
+  if (assetOpts.txparentnodes.length + assetOpts.receiptparentnodes.length >= maxStandardVsize) {
+    return { error: 'INVALID_PARENT_NODES', message: 'Mint proofs exceed the standard transaction weight budget' }
   }
   // find byte offset of tx data in the parent nodes
   assetOpts.txpos = assetOpts.txparentnodes.indexOf(assetOpts.txvalue)
@@ -679,8 +675,15 @@ function assetAllocationMint (assetOpts, txOpts, utxos, assetMap, sysChangeAddre
       message: 'Could not find receipt value in receipt parent nodes'
     }
   }
+  if (assetOpts.txpos > utils.USHRT_MAX() || assetOpts.receiptpos > utils.USHRT_MAX()) {
+    return { error: 'INVALID_PARENT_NODES', message: 'Mint proof value offset exceeds uint16' }
+  }
   const dataBuffer = syscoinBufferUtils.serializeMintSyscoin(assetOpts)
-  return createAssetTransaction(txVersion, txOpts, utxos, dataBuffer, dataAmount, assetMap, sysChangeAddress, feeRate, network)
+  const result = createAssetTransaction(txVersion, txOpts, utxos, dataBuffer, dataAmount, assetMap, sysChangeAddress, feeRate, network)
+  if (result.size > maxStandardVsize) {
+    return { error: 'INVALID_PARENT_NODES', message: 'Funded mint exceeds the standard transaction weight budget' }
+  }
+  return result
 }
 
 function syscoinBurnToAssetAllocation (txOpts, utxos, assetMap, sysChangeAddress, feeRate, network) {
@@ -763,6 +766,9 @@ function decodeRawTransaction (tx, network) {
 }
 
 function getOutputType (script) {
+  // Core reports native v2/32 P2MR as witness_unknown. Confirm its exact
+  // script encoding before displaying an address for the witness program.
+  if (script.length === 34 && script[0] === bitcoinops.OP_2 && script[1] === 32) return 'witness_unknown'
   try {
     const chunks = bitcoin.script.decompile(script)
     if (!chunks) return 'nonstandard'
@@ -876,6 +882,8 @@ function getOutputAddresses (script, network) {
     const targetNetwork = network || utils.syscoinNetworks.mainnet
 
     switch (type) {
+      case 'witness_unknown':
+        return [bitcoin.address.toBech32(script.subarray(2), 2, targetNetwork.bech32)]
       case 'pubkeyhash':
         return [bitcoin.address.fromOutputScript(script, targetNetwork)]
       case 'scripthash':
@@ -909,6 +917,11 @@ function getOutputAddresses (script, network) {
   }
 }
 
+function formatAssetAmount (amount) {
+  const digits = amount.toString(10).padStart(9, '0')
+  return digits.slice(0, -8) + '.' + digits.slice(-8)
+}
+
 function decodeSyscoinData (tx) {
   const syscoinData = {
     txtype: getSyscoinTxType(tx.version),
@@ -930,7 +943,7 @@ function decodeSyscoinData (tx) {
             values: allocation.values.map(value => ({
               n: value.n,
               value: value.value.toString(),
-              valueFormatted: (value.value.toNumber() / 100000000).toFixed(8)
+              valueFormatted: formatAssetAmount(value.value)
             }))
           }))
         }
@@ -1020,7 +1033,7 @@ function decodeBurnData (tx) {
           values: allocation.values.map(value => ({
             n: value.n,
             value: value.value.toString(),
-            valueFormatted: (value.value.toNumber() / 100000000).toFixed(8)
+            valueFormatted: formatAssetAmount(value.value)
           }))
         }))
         : null
@@ -1059,7 +1072,7 @@ function decodeMintData (tx) {
           values: allocation.values.map(value => ({
             n: value.n,
             value: value.value.toString(),
-            valueFormatted: (value.value.toNumber() / 100000000).toFixed(8)
+            valueFormatted: formatAssetAmount(value.value)
           }))
         }))
         : null,
