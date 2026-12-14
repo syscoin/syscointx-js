@@ -117,22 +117,18 @@ function createTransaction (txOpts, utxos, changeAddress, outputsArr, feeRate, n
     }
     txVersion = utils.SYSCOIN_TX_VERSION_NEVM_DATA
     dataBuffer = syscoinBufferUtils.serializePoDA({ blobHash: txOpts.blobHash })
-    totalMemoLen = bitcoin.payments.embed({ data: [dataBuffer] }).output.length
   }
+  const pendingScript = dataBuffer && bitcoin.payments.embed({ data: [dataBuffer] }).output
   let res
   try {
-    res = coinSelect.coinSelect(utxos.utxos, inputsArr, outputsArr, feeRate, txVersion, totalMemoLen, totalBlobLen, options)
+    res = coinSelect.coinSelect(utxos.utxos, inputsArr, outputsArr, feeRate, txVersion, pendingScript?.length, totalBlobLen, options)
   } catch (error) {
     return { error: 'INVALID_OUTPUT_SCRIPT', message: error.message }
   }
+  const subtractFee = requested.some(output => output.subtractFeeFrom === true)
   if (!res.inputs && !res.outputs) {
-    // A relay-policy failure is not a request to consume additional asset UTXOs.
-    if (res.error === 'DUST_OUTPUT' || res.error === 'SUBTRACT_FEE_FAILED') return res
-    if (txOpts.blobHash) {
-      console.log('createTransaction: inputs or outputs are empty after coinSelect creating blob')
-      // Return the complete error object from coinselect
-      return res
-    }
+    // Never fall back to spending asset carriers on a bounded native payment.
+    if (subtractFee || txOpts.blobHash || res.error === 'DUST_OUTPUT') return res
     const assetAllocations = []
     console.log('createTransaction: inputs or outputs are empty after coinSelect trying to fund with Syscoin Asset inputs...')
     try {
@@ -164,14 +160,8 @@ function createTransaction (txOpts, utxos, changeAddress, outputsArr, feeRate, n
       }
       res.outputs.push(dataOutput)
     }
-  } else if (dataBuffer) {
-    const updatedData = [dataBuffer]
-    const dataScript = bitcoin.payments.embed({ data: [Buffer.concat(updatedData)] }).output
-    const dataOutput = {
-      script: dataScript,
-      value: ext.BN_ZERO
-    }
-    res.outputs.push(dataOutput)
+  } else if (pendingScript) {
+    res.outputs.push({ script: pendingScript, value: ext.BN_ZERO })
   }
   const inputs = res.inputs
   let outputs = res.outputs
@@ -202,6 +192,12 @@ function createTransaction (txOpts, utxos, changeAddress, outputsArr, feeRate, n
     // createTransaction's native and asset-funded sends are fully input-funded.
     // Mint/burn accounting belongs to createAssetTransaction and is unchanged.
     res.fee = ext.sub(coinSelect.utils.sumOrNaN(inputs), coinSelect.utils.sumOrNaN(outputs))
+    if (subtractFee) {
+      const paid = coinSelect.utils.sumOrNaN(outputs.slice(0, requested.length))
+      if (!res.fee || res.fee.isNeg() || !paid.add(res.fee).eq(coinSelect.utils.sumOrNaN(requested))) {
+        return { error: 'SUBTRACT_FEE_FAILED' }
+      }
+    }
   } catch (error) {
     return { error: 'INVALID_OUTPUT_SCRIPT', message: error.message }
   }
