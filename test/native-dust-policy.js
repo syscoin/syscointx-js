@@ -186,6 +186,24 @@ test('ordinary native fee is the actual input/output difference after optimizati
   const actual = result.inputs.reduce((n, i) => n.add(i.value), new BN(0)).sub(result.outputs.reduce((n, o) => n.add(o.value), new BN(0)))
   assert.equal(result.fee.toString(), actual.toString())
 })
+test('ordinary P2PKH reserves the full key unless compression is known, including preselected inputs', () => {
+  const p2pkh = destinations[1][1].address
+  const pay = (amounts, profile, preselected) => {
+    const utxos = amounts.map((value, vout) => ({ type: 'LEGACY', txId: '01'.repeat(32), vout, value: new BN(value), ...profile }))
+    const result = candidate.createTransaction({}, { utxos, assets: new Map() }, owner,
+      [{ address: owner, value: new BN(100000) }], new BN(10), network, preselected ? utxos.slice() : [])
+    assert.equal(utxos[0].p2pkhCompressed, profile.p2pkhCompressed)
+    return result
+  }
+  for (const preselected of [false, true]) {
+    for (const [profile, size] of [[{}, 180], [{ address: p2pkh }, 180], [{ address: p2pkh, p2pkhCompressed: true }, 148], [{ address: destinations[2][1].address }, 147]]) {
+      assert.equal(pay([60000, 60000], profile, preselected).fee.toNumber(), 10 * (11 + 2 * size + 2 * 34))
+    }
+    // A retry through asset funding must not drop the reserve on ordinary inputs.
+    assert.equal(pay([35000, 35000, 35530], { address: p2pkh }, preselected).error, 'INSUFFICIENT_FUNDS')
+  }
+})
+
 test('MAX preserves an exact dust-threshold recipient, never silently drops it', () => {
   assert.ok(build(406, undefined, { input: 406, max: true }).error)
   const result = build(407, undefined, { input: 407, max: true })

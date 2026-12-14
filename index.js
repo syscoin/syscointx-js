@@ -121,6 +121,20 @@ function createTransaction (txOpts, utxos, changeAddress, outputsArr, feeRate, n
   const pendingScript = dataBuffer && bitcoin.payments.embed({ data: [dataBuffer] }).output
   let res
   try {
+    if (txVersion === 2) {
+      // A P2PKH address alone cannot tell us how its signer encodes the pubkey.
+      const reserve = input => {
+        if (input.type !== 'LEGACY' || input.assetInfo || typeof input.p2pkhCompressed === 'boolean') return input
+        try {
+          if (input.address && encodeAddress(input.address)[0] !== bitcoinops.OP_DUP) return input
+        } catch (_) {
+          // Some direct callers supply script hex instead of an address.
+        }
+        return { ...input, p2pkhCompressed: false }
+      }
+      utxos = { ...utxos, utxos: utxos.utxos.map(reserve) }
+      inputsArr = inputsArr.map(reserve)
+    }
     res = coinSelect.coinSelect(utxos.utxos, inputsArr, outputsArr, feeRate, txVersion, pendingScript?.length, totalBlobLen, options)
   } catch (error) {
     return { error: 'INVALID_OUTPUT_SCRIPT', message: error.message }
