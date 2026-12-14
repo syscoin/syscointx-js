@@ -349,6 +349,10 @@ function getAllocationsFromOutputs (outputs) {
 }
 
 function getAllocationsFromTx (tx) {
+  // Mint parents carry allocations but have separate funding rules. Core verifies the proof.
+  if (tx.version === utils.SYSCOIN_TX_VERSION_ALLOCATION_MINT) {
+    return readMintData(tx)?.allocation ?? null
+  }
   if (!utils.isSyscoinTx(tx.version)) {
     return null
   }
@@ -1040,23 +1044,24 @@ function decodeBurnData (tx) {
   }
 }
 
+function readMintData (tx) {
+  try {
+    const data = tx.outs.find(out => out.script?.[0] === bitcoinops.OP_RETURN)
+    const chunks = data && bitcoin.script.decompile(data.script)
+    if (!chunks || !chunks[1]) return null
+    // Core allows one witness commitment before the mint payload.
+    const marker = chunks[1].length >= 36 && Buffer.from(chunks[1].subarray(0, 4)).readUInt32BE() === 0xaa21a9ed
+    const i = marker ? 2 : 1
+    if (chunks.length !== i + 1 || typeof chunks[i] === 'number') return null
+    return syscoinBufferUtils.deserializeMintSyscoin(Buffer.from(chunks[i]))
+  } catch {
+    return null
+  }
+}
+
 function decodeMintData (tx) {
   try {
-    let opReturnScript = null
-    for (let i = 0; i < tx.outs.length; i++) {
-      const output = tx.outs[i]
-      const chunks = bitcoin.script.decompile(output.script)
-      if (chunks && chunks[0] === bitcoinops.OP_RETURN && chunks[1]) {
-        opReturnScript = chunks[1]
-        break
-      }
-    }
-
-    if (!opReturnScript) {
-      return null
-    }
-
-    const mintData = syscoinBufferUtils.deserializeMintSyscoin(Buffer.isBuffer(opReturnScript) ? opReturnScript : Buffer.from(opReturnScript))
+    const mintData = readMintData(tx)
     if (!mintData) {
       return null
     }
