@@ -186,6 +186,24 @@ test('ordinary native fee is the actual input/output difference after optimizati
   const actual = result.inputs.reduce((n, i) => n.add(i.value), new BN(0)).sub(result.outputs.reduce((n, o) => n.add(o.value), new BN(0)))
   assert.equal(result.fee.toString(), actual.toString())
 })
+test('ordinary P2PKH reserves the full key unless compression is known, including preselected inputs', () => {
+  const p2pkh = destinations[1][1].address
+  const pay = (amounts, profile, preselected) => {
+    const utxos = amounts.map((value, vout) => ({ type: 'LEGACY', txId: '01'.repeat(32), vout, value: new BN(value), ...profile }))
+    const result = candidate.createTransaction({}, { utxos, assets: new Map() }, owner,
+      [{ address: owner, value: new BN(100000) }], new BN(10), network, preselected ? utxos.slice() : [])
+    assert.equal(utxos[0].p2pkhCompressed, profile.p2pkhCompressed)
+    return result
+  }
+  for (const preselected of [false, true]) {
+    for (const [profile, size] of [[{}, 180], [{ address: p2pkh }, 180], [{ address: p2pkh, p2pkhCompressed: true }, 148], [{ address: destinations[2][1].address }, 147]]) {
+      assert.equal(pay([60000, 60000], profile, preselected).fee.toNumber(), 10 * (11 + 2 * size + 2 * 34))
+    }
+    // A retry through asset funding must not drop the reserve on ordinary inputs.
+    assert.equal(pay([35000, 35000, 35530], { address: p2pkh }, preselected).error, 'INSUFFICIENT_FUNDS')
+  }
+})
+
 test('MAX preserves an exact dust-threshold recipient, never silently drops it', () => {
   assert.ok(build(406, undefined, { input: 406, max: true }).error)
   const result = build(407, undefined, { input: 407, max: true })
@@ -461,4 +479,61 @@ test('PoDA funding, optimization and reported size charge the complete sidecar p
   }
   assert.equal(candidate.createPoDA(opts(0), inputs, owner, rate, network).error, 'INVALID_BLOB')
   assert.equal(candidate.createPoDA(opts(2097153), inputs, owner, rate, network).error, 'INVALID_BLOB')
+})
+
+test('fee subtraction preserves the displayed gross and returns all surplus to the selected change script', () => {
+  const payment = { address: destinations[1][1].address, value: new BN(10000), subtractFeeFrom: true }
+  const send = (value, fixed) => candidate.createTransaction({ rbf: true }, coins(value), owner, [payment], new BN(1), network, fixed)
+  for (const result of [send(100000), send(100000, coins(100000).utxos)]) {
+    assertFinal(result)
+    assert.equal(result.inputs.length, 1)
+    assert.equal(result.outputs.length, 2)
+    assert.equal(result.outputs[1].address, owner)
+    assert.equal(result.outputs[1].value.toString(), '90000')
+    assert.equal(result.outputs[0].value.add(result.fee).toString(), '10000')
+    assert.equal(result.fee.toString(), result.size.toString())
+  }
+  assert.equal(send(10293).error, 'DUST_OUTPUT')
+  assert.equal(send(10294).outputs[1].value.toString(), '294')
+})
+test('fee subtraction cannot spend asset carriers as ordinary native inputs', () => {
+  const funds = coins()
+  funds.utxos[0].assetInfo = { assetGuid: '123456', value: new BN(1000) }
+  for (const fixed of [undefined, funds.utxos]) {
+    const result = candidate.createTransaction({ rbf: true }, funds, owner,
+      [{ address: owner, value: new BN(100000), subtractFeeFrom: true }], new BN(1), network, fixed)
+    assert.ok(result.error)
+    assert.equal(result.inputs, undefined)
+    assert.equal(result.outputs, undefined)
+  }
+})
+
+test('marked sends fund the serialized memo script on both sides of OP_PUSHDATA1', () => {
+  for (const length of [75, 76, 80]) {
+    const tx = { memoHeader: Buffer.from([0xff]), memo: Buffer.alloc(length - 1, 1) }
+    for (const amount of [90000, 100000]) {
+      const result = build(amount, undefined, { input: 100000, tx, rate: 3, max: true })
+      assert.equal(result.success, true)
+      const memo = result.outputs.at(-1)
+      assert.equal(memo.script.length, length + (length < 76 ? 2 : 3))
+      assert.equal(memo.value.toNumber(), 0)
+      assert.equal(result.fee.toString(), result.size.muln(3).toString())
+      assert.equal(result.outputs[0].value.add(result.fee).toNumber(), amount)
+    }
+  }
+})
+
+test('a stale selector cannot turn the remainder of a bounded send into a fee', () => {
+  const selector = require('coinselectsyscoin')
+  const select = selector.coinSelect
+  try {
+    selector.coinSelect = (utxos, inputs, outputs) => ({
+      inputs: utxos,
+      outputs: [{ ...outputs[0], value: new BN(9887) }],
+      fee: new BN(113)
+    })
+    assert.equal(build(10000, undefined, { max: true }).error, 'SUBTRACT_FEE_FAILED')
+  } finally {
+    selector.coinSelect = select
+  }
 })

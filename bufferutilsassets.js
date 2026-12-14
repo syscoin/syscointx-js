@@ -182,6 +182,10 @@ function deserializeMintSyscoin (buffer) {
   mintSyscoin.receiptparentnodes = bufferReader.readVarSlice()
   mintSyscoin.txroot = bufferReader.readSlice(32)
   mintSyscoin.receiptroot = bufferReader.readSlice(32)
+  if (bufferReader.offset !== buffer.length || mintSyscoin.txpos >= mintSyscoin.txparentnodes.length ||
+    mintSyscoin.receiptpos >= mintSyscoin.receiptparentnodes.length) {
+    throw new Error('Invalid mint data')
+  }
   return mintSyscoin
 }
 

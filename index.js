@@ -117,22 +117,32 @@ function createTransaction (txOpts, utxos, changeAddress, outputsArr, feeRate, n
     }
     txVersion = utils.SYSCOIN_TX_VERSION_NEVM_DATA
     dataBuffer = syscoinBufferUtils.serializePoDA({ blobHash: txOpts.blobHash })
-    totalMemoLen = bitcoin.payments.embed({ data: [dataBuffer] }).output.length
   }
+  const pendingScript = dataBuffer && bitcoin.payments.embed({ data: [dataBuffer] }).output
   let res
   try {
-    res = coinSelect.coinSelect(utxos.utxos, inputsArr, outputsArr, feeRate, txVersion, totalMemoLen, totalBlobLen, options)
+    if (txVersion === 2) {
+      // A P2PKH address alone cannot tell us how its signer encodes the pubkey.
+      const reserve = input => {
+        if (input.type !== 'LEGACY' || input.assetInfo || typeof input.p2pkhCompressed === 'boolean') return input
+        try {
+          if (input.address && encodeAddress(input.address)[0] !== bitcoinops.OP_DUP) return input
+        } catch (_) {
+          // Some direct callers supply script hex instead of an address.
+        }
+        return { ...input, p2pkhCompressed: false }
+      }
+      utxos = { ...utxos, utxos: utxos.utxos.map(reserve) }
+      inputsArr = inputsArr.map(reserve)
+    }
+    res = coinSelect.coinSelect(utxos.utxos, inputsArr, outputsArr, feeRate, txVersion, pendingScript?.length, totalBlobLen, options)
   } catch (error) {
     return { error: 'INVALID_OUTPUT_SCRIPT', message: error.message }
   }
+  const subtractFee = requested.some(output => output.subtractFeeFrom === true)
   if (!res.inputs && !res.outputs) {
-    // A relay-policy failure is not a request to consume additional asset UTXOs.
-    if (res.error === 'DUST_OUTPUT' || res.error === 'SUBTRACT_FEE_FAILED') return res
-    if (txOpts.blobHash) {
-      console.log('createTransaction: inputs or outputs are empty after coinSelect creating blob')
-      // Return the complete error object from coinselect
-      return res
-    }
+    // Never fall back to spending asset carriers on a bounded native payment.
+    if (subtractFee || txOpts.blobHash || res.error === 'DUST_OUTPUT') return res
     const assetAllocations = []
     console.log('createTransaction: inputs or outputs are empty after coinSelect trying to fund with Syscoin Asset inputs...')
     try {
@@ -164,14 +174,8 @@ function createTransaction (txOpts, utxos, changeAddress, outputsArr, feeRate, n
       }
       res.outputs.push(dataOutput)
     }
-  } else if (dataBuffer) {
-    const updatedData = [dataBuffer]
-    const dataScript = bitcoin.payments.embed({ data: [Buffer.concat(updatedData)] }).output
-    const dataOutput = {
-      script: dataScript,
-      value: ext.BN_ZERO
-    }
-    res.outputs.push(dataOutput)
+  } else if (pendingScript) {
+    res.outputs.push({ script: pendingScript, value: ext.BN_ZERO })
   }
   const inputs = res.inputs
   let outputs = res.outputs
@@ -202,6 +206,12 @@ function createTransaction (txOpts, utxos, changeAddress, outputsArr, feeRate, n
     // createTransaction's native and asset-funded sends are fully input-funded.
     // Mint/burn accounting belongs to createAssetTransaction and is unchanged.
     res.fee = ext.sub(coinSelect.utils.sumOrNaN(inputs), coinSelect.utils.sumOrNaN(outputs))
+    if (subtractFee) {
+      const paid = coinSelect.utils.sumOrNaN(outputs.slice(0, requested.length))
+      if (!res.fee || res.fee.isNeg() || !paid.add(res.fee).eq(coinSelect.utils.sumOrNaN(requested))) {
+        return { error: 'SUBTRACT_FEE_FAILED' }
+      }
+    }
   } catch (error) {
     return { error: 'INVALID_OUTPUT_SCRIPT', message: error.message }
   }
@@ -353,6 +363,10 @@ function getAllocationsFromOutputs (outputs) {
 }
 
 function getAllocationsFromTx (tx) {
+  // Mint parents carry allocations but have separate funding rules. Core verifies the proof.
+  if (tx.version === utils.SYSCOIN_TX_VERSION_ALLOCATION_MINT) {
+    return readMintData(tx)?.allocation ?? null
+  }
   if (!utils.isSyscoinTx(tx.version)) {
     return null
   }
@@ -1044,23 +1058,24 @@ function decodeBurnData (tx) {
   }
 }
 
+function readMintData (tx) {
+  try {
+    const data = tx.outs.find(out => out.script?.[0] === bitcoinops.OP_RETURN)
+    const chunks = data && bitcoin.script.decompile(data.script)
+    if (!chunks || !chunks[1]) return null
+    // Core allows one witness commitment before the mint payload.
+    const marker = chunks[1].length >= 36 && Buffer.from(chunks[1].subarray(0, 4)).readUInt32BE() === 0xaa21a9ed
+    const i = marker ? 2 : 1
+    if (chunks.length !== i + 1 || typeof chunks[i] === 'number') return null
+    return syscoinBufferUtils.deserializeMintSyscoin(Buffer.from(chunks[i]))
+  } catch {
+    return null
+  }
+}
+
 function decodeMintData (tx) {
   try {
-    let opReturnScript = null
-    for (let i = 0; i < tx.outs.length; i++) {
-      const output = tx.outs[i]
-      const chunks = bitcoin.script.decompile(output.script)
-      if (chunks && chunks[0] === bitcoinops.OP_RETURN && chunks[1]) {
-        opReturnScript = chunks[1]
-        break
-      }
-    }
-
-    if (!opReturnScript) {
-      return null
-    }
-
-    const mintData = syscoinBufferUtils.deserializeMintSyscoin(Buffer.isBuffer(opReturnScript) ? opReturnScript : Buffer.from(opReturnScript))
+    const mintData = readMintData(tx)
     if (!mintData) {
       return null
     }

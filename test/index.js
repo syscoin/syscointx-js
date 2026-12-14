@@ -211,6 +211,24 @@ fixtures.forEach(function (f) {
             const asset = syscoinBufferUtils.deserializeMintSyscoin(chunkBuf)
             t.same(asset, f.expected.asset)
             t.same(asset.allocation, f.expected.asset.allocation)
+            const parent = { version: res.txVersion, outs: res.outputs }
+            t.same(syscointx.getAllocationsFromTx(parent), asset.allocation, 'wallet reads mint allocations from its parent')
+            t.notOk(utils.isAssetAllocationTx(parent.version), 'mint funding rules stay separate')
+            t.equal(syscointx.getAllocationsFromTx({ ...parent, version: 2 }), null)
+            const prefix = syscoinBufferUtils.serializeAssetAllocations(asset.allocation)
+            const read = (...data) => syscointx.getAllocationsFromTx({
+              ...parent, outs: [{ script: bitcoin.script.compile([bitcoinops.OP_RETURN, ...data]) }]
+            })
+            const marker = Buffer.alloc(36)
+            marker.writeUInt32BE(0xaa21a9ed)
+            t.same(read(marker, chunkBuf), asset.allocation, 'witness commitment before mint')
+            t.equal(read(chunkBuf, prefix), null, 'unexpected second push')
+            t.equal(read(prefix), null, 'incomplete mint metadata')
+            t.equal(read(Buffer.concat([chunkBuf, Buffer.of(0)])), null, 'trailing bytes')
+            for (const invalid of [{ txpos: asset.txparentnodes.length }, { receiptpos: asset.receiptparentnodes.length }]) {
+              const proof = syscoinBufferUtils.serializeMintSyscoin({ ...asset, ...invalid })
+              t.equal(read(Buffer.concat([prefix, proof])), null, 'proof offset outside parent')
+            }
           }
         }
       })
